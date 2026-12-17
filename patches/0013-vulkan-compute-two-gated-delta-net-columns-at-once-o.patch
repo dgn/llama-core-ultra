@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 16:26:58 +0100
+Subject: [PATCH 13/14] vulkan: compute two gated delta net columns at once on
+ Intel
+
+Every column loaded the same k and q rows again. Two columns per subgroup share them.
+
+Core Ultra 7 165H, 16 heads x 512 tokens: 2.2 -> 1.1 ms.
+
+Qwen4-35B-A3B, pp512 with 8k context, mean of 4 runs: 271 -> 281 t/s.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  7 +-
+ .../vulkan-shaders/gated_delta_net.comp       | 76 +++++++++----------
+ 2 files changed, 42 insertions(+), 41 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 9ffd39a..d5cb2ab 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4800,14 +4800,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             }
+ 
+             const uint32_t cols_per_wg = gdn_subgroup_size / lanes_per_column;
+-            const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg};
++            // two columns per lane group halve the loads of k and q, four are slower again
++            const uint32_t gdn_columns = device->vendor_id == VK_VENDOR_ID_INTEL && S_V == 128u ? 2 : 1;
++            GGML_ASSERT((S_V % (cols_per_wg * gdn_columns)) == 0);
++            const std::array<uint32_t, 3> wg_denoms = {1u, 1u, cols_per_wg * gdn_columns};
+ 
+             for (uint32_t kda = 0; kda < 2; kda++) {
+                 for (uint32_t rep = 0; rep < 2; rep++) {
+                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
+                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
+                         name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+-                        wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
++                        wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep, gdn_columns}, 1, true, use_subgroup_ops, gdn_subgroup_size);
+                 }
+             }
+         }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+index 75c32a0..bd99559 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/gated_delta_net.comp
+@@ -17,6 +17,7 @@ layout(constant_id = 2) const uint SUBGROUP_SIZE = 32;
+ layout(constant_id = 3) const uint LANES_PER_COLUMN = 32;
+ layout(constant_id = 4) const bool PACKED_ROWS = false;
+ layout(constant_id = 5) const uint REPLAY = 0;
++layout(constant_id = 6) const uint NC = 1;  // columns per lane group, they share the loads of k and q
+ 
+ const uint COLS_PER_WG = SUBGROUP_SIZE / LANES_PER_COLUMN;
+ const uint ROWS_PER_LANE = S_V / LANES_PER_COLUMN;
+@@ -117,7 +118,7 @@ void main() {
+     const uint head_id = gl_WorkGroupID.x;
+     const uint seq_id = gl_WorkGroupID.y;
+     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
+-    const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
++    const uint col = (gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN)) * NC;
+ 
+     const uint iq1 = head_id % neq1;
+     const uint iq3 = seq_id / rq3;
+@@ -129,9 +130,9 @@ void main() {
+     const uint state_out_base      = (seq_id * H + head_id) * state_size;
+     const uint state_size_per_snap = state_size * H * n_seqs;
+ 
+-    FLOAT_TYPE s_shard[ROWS_PER_LANE];
+-    [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-        s_shard[r] = FLOAT_TYPE(data_state[state_in_base + col * S_V + row_index(r, lane)]);
++    FLOAT_TYPE s_shard[NC * ROWS_PER_LANE];
++    [[unroll]] for (uint c = 0; c < NC; c++) [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++        s_shard[c * ROWS_PER_LANE + r] = FLOAT_TYPE(data_state[state_in_base + (col + c) * S_V + row_index(r, lane)]);
+     }
+ 
+     if (REPLAY != 0) {
+@@ -160,25 +161,23 @@ void main() {
+                 }
+             }
+ 
+-            const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col]);
+-
+             // same update as below, without the attention output
+-            FLOAT_TYPE kv_shard = 0.0;
+-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+-            }
+-            FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+-
+-            FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
+-
+-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
++            [[unroll]] for (uint c = 0; c < NC; c++) {
++                const FLOAT_TYPE v_val = FLOAT_TYPE(data_pv[v_off + col + c]);
++                FLOAT_TYPE kv_shard = 0.0;
++                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                    kv_shard += g_exp[r] * s_shard[c * ROWS_PER_LANE + r] * k_reg[r];
++                }
++                const FLOAT_TYPE delta_col = (v_val - reduce_partial(kv_shard)) * beta_val;
++                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                    s_shard[c * ROWS_PER_LANE + r] = g_exp[r] * s_shard[c * ROWS_PER_LANE + r] + k_reg[r] * delta_col;
++                }
+             }
+         }
+ 
+         if (keep != 0) {
+-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++            [[unroll]] for (uint c = 0; c < NC; c++) [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                data_dst[s_off + state_out_base + (col + c) * S_V + row_index(r, lane)] = s_shard[c * ROWS_PER_LANE + r];
+             }
+         }
+     }
+@@ -217,25 +216,24 @@ void main() {
+             }
+         }
+ 
+-        const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col]);
+-
+-        FLOAT_TYPE kv_shard = 0.0;
+-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            kv_shard += g_exp[r] * s_shard[r] * k_reg[r];
+-        }
+-        FLOAT_TYPE kv_col = reduce_partial(kv_shard);
+-
+-        FLOAT_TYPE delta_col = (v_val - kv_col) * beta_val;
++        [[unroll]] for (uint c = 0; c < NC; c++) {
++            const FLOAT_TYPE v_val = FLOAT_TYPE(data_v[v_off + col + c]);
++            FLOAT_TYPE kv_shard = 0.0;
++            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                kv_shard += g_exp[r] * s_shard[c * ROWS_PER_LANE + r] * k_reg[r];
++            }
++            const FLOAT_TYPE delta_col = (v_val - reduce_partial(kv_shard)) * beta_val;
+ 
+-        FLOAT_TYPE attn_partial = 0.0;
+-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            s_shard[r] = g_exp[r] * s_shard[r] + k_reg[r] * delta_col;
+-            attn_partial += s_shard[r] * q_reg[r];
+-        }
+-        FLOAT_TYPE attn_col = reduce_partial(attn_partial);
++            FLOAT_TYPE attn_partial = 0.0;
++            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                s_shard[c * ROWS_PER_LANE + r] = g_exp[r] * s_shard[c * ROWS_PER_LANE + r] + k_reg[r] * delta_col;
++                attn_partial += s_shard[c * ROWS_PER_LANE + r] * q_reg[r];
++            }
++            const FLOAT_TYPE attn_col = reduce_partial(attn_partial);
+ 
+-        if (lane == 0) {
+-            data_dst[attn_off + col] = attn_col * scale;
++            if (lane == 0) {
++                data_dst[attn_off + col + c] = attn_col * scale;
++            }
+         }
+ 
+         attn_off += S_V * H;
+@@ -244,8 +242,8 @@ void main() {
+             const int target_slot = int(n_tokens) - 1 - int(t);
+             if (target_slot >= 0 && target_slot < int(K)) {
+                 const uint slot_base = s_off + uint(target_slot) * state_size_per_snap + state_out_base;
+-                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-                    data_dst[slot_base + col * S_V + row_index(r, lane)] = s_shard[r];
++                [[unroll]] for (uint c = 0; c < NC; c++) [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++                    data_dst[slot_base + (col + c) * S_V + row_index(r, lane)] = s_shard[c * ROWS_PER_LANE + r];
+                 }
+             }
+         }
+@@ -253,8 +251,8 @@ void main() {
+ 
+     // replay with keep: the state output is the state after the replay
+     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
++        [[unroll]] for (uint c = 0; c < NC; c++) [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
++            data_dst[s_off + state_out_base + (col + c) * S_V + row_index(r, lane)] = s_shard[c * ROWS_PER_LANE + r];
+         }
+     }
+ }

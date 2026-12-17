@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 10:35:32 +0100
+Subject: [PATCH 01/14] sampling: read the logits with streaming loads
+
+On Intel iGPUs with Mesa the logits are in write-combined memory, where normal loads are very slow. Copy the row with SSE4.1 streaming loads first. The instruction set is checked at runtime, because the default x86-64 build does not enable SSE4.1.
+
+Same text with and without it. On a Core Ultra 7 165H with MTP, generation goes from 20.6 to 22.6 t/s compared to a plain memcpy (together with the next read-back patch).
+
+Based on a patch by Francesco Bianco, https://github.com/francescobianco/yoga-ai (patches/0002), where the streaming loads were compiled out in a default build.
+---
+ common/sampling.cpp | 51 +++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..823e915 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -16,6 +16,48 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++#define COMMON_X86_STREAM_LOAD
++
++// streaming loads need SSE4.1, which the default x86-64 target does not include
++__attribute__((target("sse4.1")))
++static void copy_from_wc_sse41(float * dst, const float * src, size_t n) {
++    _mm_mfence(); // do not reuse a line that was loaded before the GPU wrote it
++    size_t i = 0;
++    for (; i < n && (reinterpret_cast<uintptr_t>(src + i) & 15) != 0; ++i) {
++        dst[i] = src[i];
++    }
++    for (; i + 16 <= n; i += 16) {
++        __m128i * p = reinterpret_cast<__m128i *>(const_cast<float *>(src + i));
++        const __m128i a = _mm_stream_load_si128(p);
++        const __m128i b = _mm_stream_load_si128(p + 1);
++        const __m128i c = _mm_stream_load_si128(p + 2);
++        const __m128i d = _mm_stream_load_si128(p + 3);
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i),      a);
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i + 4),  b);
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i + 8),  c);
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i + 12), d);
++    }
++    for (; i < n; ++i) {
++        dst[i] = src[i];
++    }
++}
++#endif
++
++// The logits can be in write-combined memory, e.g. with Vulkan on Intel iGPUs, where Mesa has no host-cached coherent
++// memory type. Normal loads from it are very slow, streaming loads are not.
++static void copy_from_wc(float * dst, const float * src, size_t n) {
++#if defined(COMMON_X86_STREAM_LOAD)
++    static const bool stream = __builtin_cpu_supports("sse4.1");
++    if (stream) {
++        copy_from_wc_sse41(dst, src, n);
++        return;
++    }
++#endif
++    memcpy(dst, src, n * sizeof(float));
++}
++
+ // the ring buffer works similarly to std::deque, but with a fixed capacity
+ // TODO: deduplicate with llama-impl.h
+ template<typename T>
+@@ -154,8 +196,11 @@ struct common_sampler {
+                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+             }
+         } else {
+-            const auto * logits = llama_get_logits_ith(ctx, idx);
+-            GGML_ASSERT(logits != nullptr);
++            const auto * logits_src = llama_get_logits_ith(ctx, idx);
++            GGML_ASSERT(logits_src != nullptr);
++            logits_copy.resize(n_vocab);
++            copy_from_wc(logits_copy.data(), logits_src, n_vocab);
++            const float * logits = logits_copy.data();
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+@@ -170,6 +215,8 @@ struct common_sampler {
+     }
+ 
+     mutable int64_t t_total_us = 0;
++
++    std::vector<float> logits_copy = {}; // cached copy of the logits row (see copy_from_wc)
+ };
+ 
+ std::string common_params_sampling::print() const {

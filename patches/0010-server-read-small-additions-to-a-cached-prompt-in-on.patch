@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 10:35:57 +0100
+Subject: [PATCH 10/14] server: read small additions to a cached prompt in one
+ batch
+
+A few new tokens were split into up to three batches with a checkpoint before each: before the last user message, the message, and the last 4 tokens. For up to 128 new tokens, create one checkpoint of the cached part and decode everything in one batch. If the end of the prompt changes later, up to 128 more tokens have to be read again.
+
+Qwen4-35B-A3B on a Core Ultra 7 165H with a cached prompt of about 10k tokens, time to read the new ones, mean of 2 runs:
+- 21 tokens: 0.78 -> 0.55 s
+- 45 tokens: 0.82 -> 0.56 s
+- 77 tokens: 1.02 -> 0.74 s
+---
+ tools/server/server-context.cpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 2b58392..397ea2d 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4531,6 +4531,13 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // a small addition to a cached prompt is read in one batch, after one checkpoint of the cached part.
++                    // splitting it costs an extra decode and checkpoint each time, more than reading a few tokens again if they change
++                    static constexpr int32_t n_small_addition = 128;
++                    const int32_t n_prompt_cached = slot.stats.n_prompt_cached;
++                    const bool split_prompt = do_checkpoint &&
++                        !(n_prompt_cached > 0 && slot.task->n_tokens() - n_prompt_cached <= std::min(n_small_addition, n_ubatch));
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -4569,7 +4576,7 @@ private:
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (split_prompt && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -4583,7 +4590,7 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        if (split_prompt) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+@@ -4653,6 +4660,10 @@ private:
+                             slot.prompt.checkpoints.empty() ||
+                             is_last_user_message || near_prompt_end ||
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
++
++                    // the state was just restored from this checkpoint
++                    do_checkpoint = do_checkpoint && (split_prompt ||
++                            slot.prompt.checkpoints.empty() || slot.prompt.checkpoints.back()->n_tokens != n_tokens_start);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

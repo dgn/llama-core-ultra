@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 10:35:56 +0100
+Subject: [PATCH 06/14] vulkan: read the staging buffer with streaming loads
+
+Without a host-cached coherent memory type, as on Intel iGPUs with Mesa, the staging buffer is write-combined and memcpy from it is very slow. This mostly affects large reads such as the server's context checkpoints.
+
+Core Ultra 7 165H, Qwen4-35B-A3B: saving a 66.5 MiB checkpoint takes ~40 ms instead of 300 ms, the server makes up to three per request.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp | 44 ++++++++++++++++++--
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h    |  2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp         |  8 +---
+ 3 files changed, 45 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 88d3fd9..a03cf48 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -409,6 +409,46 @@ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & p
+     return subctx;
+ }
+ 
++#if defined(__x86_64__) && defined(__GNUC__)
++#include <immintrin.h>
++
++__attribute__((target("sse4.1")))
++static void ggml_vk_stream_copy(uint8_t * dst, const uint8_t * src, size_t n) {
++    _mm_mfence(); // do not reuse a line that was loaded before the GPU wrote it
++    const size_t head = std::min(n, (size_t) (-(uintptr_t) src & 15));
++    memcpy(dst, src, head);
++    size_t i = head;
++    for (; i + 64 <= n; i += 64) {
++        __m128i * p = (__m128i *) (uintptr_t) (src + i);
++        const __m128i a = _mm_stream_load_si128(p);
++        const __m128i b = _mm_stream_load_si128(p + 1);
++        const __m128i c = _mm_stream_load_si128(p + 2);
++        const __m128i d = _mm_stream_load_si128(p + 3);
++        _mm_storeu_si128((__m128i *) (dst + i),      a);
++        _mm_storeu_si128((__m128i *) (dst + i + 16), b);
++        _mm_storeu_si128((__m128i *) (dst + i + 32), c);
++        _mm_storeu_si128((__m128i *) (dst + i + 48), d);
++    }
++    memcpy(dst + i, src + i, n - i);
++}
++#endif
++
++void ggml_vk_staging_read(const vk_buffer & staging, const std::vector<vk_staging_memcpy> & cpys) {
++#if defined(__x86_64__) && defined(__GNUC__)
++    // without a host-cached memory type the staging buffer is write-combined: normal loads are very slow, streaming loads are not
++    static const bool stream = __builtin_cpu_supports("sse4.1");
++    if (stream && staging != nullptr && !(staging->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCached)) {
++        for (const auto & cpy : cpys) {
++            ggml_vk_stream_copy((uint8_t *) cpy.dst, (const uint8_t *) cpy.src, cpy.n);
++        }
++        return;
++    }
++#endif
++    for (const auto & cpy : cpys) {
++        memcpy(cpy.dst, cpy.src, cpy.n);
++    }
++}
++
+ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     ggml_vk_ctx_end(subctx);
+ 
+@@ -425,9 +465,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
+     device->device.resetFences({ device->fence });
+     ggml_vk_queue_command_pools_cleanup(device);
+ 
+-    for (auto & cpy : subctx->out_memcpys) {
+-        memcpy(cpy.dst, cpy.src, cpy.n);
+-    }
++    ggml_vk_staging_read(device->sync_staging, subctx->out_memcpys);
+ }
+ 
+ static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_context& subctx, vk_buffer& dst, size_t offset, const ggml_tensor * tensor, bool sync_staging = false) {
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index f8ecc91..7aca608 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -107,6 +107,8 @@ vk_context ggml_vk_get_transfer_ctx(ggml_backend_vk_context * ctx);
+ bool ggml_vk_submit_transfer_ctx(ggml_backend_vk_context * ctx);
+ size_t ggml_vk_align_size(size_t width, size_t align);
+ void deferred_memcpy(void * dst, const void * src, size_t size, std::vector<vk_staging_memcpy>* memcpys = nullptr);
++// run the copies out of a staging buffer
++void ggml_vk_staging_read(const vk_buffer & staging, const std::vector<vk_staging_memcpy> & cpys);
+ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_staging_memset>* memsets = nullptr);
+ 
+ // matmul
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 0724df8..6626589 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16028,9 +16028,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
+     if (tensor_idx == subctx->exit_tensor_idx) {
+         // Do staging buffer copies
+-        for (auto& cpy : subctx->out_memcpys) {
+-            memcpy(cpy.dst, cpy.src, cpy.n);
+-        }
++        ggml_vk_staging_read(ctx->sync_staging, subctx->out_memcpys);
+         subctx->in_memcpys.clear();
+         subctx->out_memcpys.clear();
+         subctx->memsets.clear();
+@@ -16706,9 +16704,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+     }
+ 
+     if (do_transfer) {
+-        for (auto& cpy : compute_ctx->out_memcpys) {
+-            memcpy(cpy.dst, cpy.src, cpy.n);
+-        }
++        ggml_vk_staging_read(ctx->sync_staging, compute_ctx->out_memcpys);
+         ctx->compute_ctx.reset();
+     }
+ }

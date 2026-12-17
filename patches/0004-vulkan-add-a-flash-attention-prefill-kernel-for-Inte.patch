@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 09:46:18 +0100
+Subject: [PATCH 04/14] vulkan: add a flash attention prefill kernel for Intel
+ Xe-LPG
+
+The generic path is slow on GPUs without cooperative matrix at head size 256. This kernel keeps 32 query rows in shared memory and loads each K/V block once per workgroup. It first gathers the columns that its rows attend to, so masked columns and the padding of row lists cost almost nothing.
+
+It requires SIMD8, or SIMD16 where SIMD8 is not available: Mesa may otherwise compile it as SIMD32, which spills heavily (1269 spills, 2774 fills) and is slower than the generic path. It also supports kv_rows, which llama.cpp uses for Qwen4's sparse attention.
+
+On a Core Ultra 7 165H, 512 tokens x 8704 kv took ~55 ms instead of 338-370 ms before the gathering was added. The gathering takes pp512 of Qwen4-35B-A3B with 8k context from 250 to 271 t/s.
+
+Based on a kernel by Francesco Bianco, https://github.com/francescobianco/yoga-ai (patches/0006).
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |  10 +
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   2 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  81 ++++++
+ .../vulkan-shaders/flash_attn_xe_prefill.comp | 275 ++++++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ tests/test-backend-ops.cpp                    |  10 +
+ 6 files changed, 379 insertions(+)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_xe_prefill.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index a5126ac..e41b413 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -194,6 +194,16 @@ struct vk_flash_attn_push_constants {
+ 
+ static_assert(sizeof(vk_flash_attn_push_constants) <= 128, "sizeof(vk_flash_attn_push_constants) must be <= 128");
+ 
++// icu: flash_attn_xe_prefill.comp
++struct vk_fa_xe_prefill_push_constants {
++    uint32_t N, KV, G, TOK;
++    uint32_t q_n1, q_n2, k_n1, k_n2, v_n1, v_n2, m_n1, d_n1, d_n2;
++    uint32_t q_off, k_off, v_off, m_off, d_off;
++    float scale;
++    uint32_t q_n3, m_n3, d_n3;
++    uint32_t n_cells, rows_off;
++};
++
+ struct vk_xe_fa_push_constants {
+     uint32_t neq1;
+     uint32_t neq2;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 2c04a27..dd14271 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1064,6 +1064,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dsv4_hc_pre_f32;
+     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
+     vk_pipeline pipeline_dsv4_hc_post_f32;
++    vk_pipeline pipeline_fa_xe_prefill_d256;  // icu
++    vk_pipeline pipeline_fa_xe_prefill_d256_rows;
+     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+     vk_pipeline pipeline_top_k_mask_f16;
+     vk_pipeline pipeline_top_k_mask_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 5238631..770fd79 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4634,6 +4634,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
++    {
++        // Without a fixed size Mesa may pick SIMD32, which spills heavily (1269:2774 spills:fills, ~10x slower than SIMD16 on a 165H).
++        auto const &env = [](const char * name, uint32_t def) { const char * v = getenv(name); return v ? (uint32_t) atoi(v) : def; };
++        const uint32_t sg = env("GGML_VK_FA_XE_SG", device->subgroup_min_size <= 8 ? 8 : 16);
++        for (uint32_t rows = 0; rows < 2; ++rows) {
++            ggml_vk_create_pipeline(device, rows ? device->pipeline_fa_xe_prefill_d256_rows : device->pipeline_fa_xe_prefill_d256,
++                rows ? "fa_xe_prefill_d256_rows" : "fa_xe_prefill_d256", flash_attn_xe_prefill_len, flash_attn_xe_prefill_data, "main", 6,
++                sizeof(vk_fa_xe_prefill_push_constants), {1, 1, 1},
++                { 256, 0u, env("GGML_VK_FA_XE_DBG", 0), env("GGML_VK_FA_XE_SR", 2), env("GGML_VK_FA_XE_BC", 32), env("GGML_VK_FA_XE_WG", 512), env("GGML_VK_FA_XE_DS", 2), rows },
++                1, false, true, sg);
++        }
++    }
+     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
+ 
+@@ -10293,7 +10305,76 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
+     return uint64_t(bias_sh) + iq_shmem + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
+ }
+ 
++// icu: dedicated prefill kernel for devices without matrix cores (FA_SCALAR path).
++// Returns false when the case is not covered; the generic path then runs.
++static bool ggml_vk_flash_attn_xe_prefill(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
++    static const bool dbg = getenv("GGML_VK_FA_XE_DEBUG") != nullptr;
++    auto xe_reject = [&](int why) {
++        if (dbg) {
++            fprintf(stderr, "fa_xe: reject %d q(%lld,%lld,%lld) k(%lld,%lld,%lld,%s) v(%s) m(%lld,%lld,%lld,%s) sinks %d src5 %d\n", why,
++                (long long)q->ne[0], (long long)q->ne[1], (long long)q->ne[2], (long long)k->ne[0], (long long)k->ne[1], (long long)k->ne[2], ggml_type_name(k->type),
++                ggml_type_name(v->type), mask ? (long long)mask->ne[0] : -1, mask ? (long long)mask->ne[1] : -1, mask ? (long long)mask->ne[2] : -1,
++                mask ? ggml_type_name(mask->type) : "-", sinks != nullptr, dst->src[5] != nullptr);
++        }
++        return false;
++    };
++    static const int env = getenv("GGML_VK_FA_XE_PREFILL") ? atoi(getenv("GGML_VK_FA_XE_PREFILL")) : 1;
++    static const int min_tok = getenv("GGML_VK_FA_XE_PREFILL_MIN") ? atoi(getenv("GGML_VK_FA_XE_PREFILL_MIN")) : 16;
++    if (!env || ctx->device->coopmat_support || ctx->device->coopmat2) {
++        return xe_reject(1);
++    }
++    const uint32_t D = (uint32_t)k->ne[0];
++    const ggml_tensor * kv_rows = dst->src[5];
++    vk_pipeline pipeline = D != 256 ? nullptr : kv_rows ? ctx->device->pipeline_fa_xe_prefill_d256_rows : ctx->device->pipeline_fa_xe_prefill_d256;  // the PV split assumes D/8 == 32
++    if (!pipeline || v->ne[0] != D || q->ne[0] != D || dst->ne[0] != D) return xe_reject(2);
++    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) return xe_reject(3);
++    const uint32_t n_stream = (uint32_t)q->ne[3];
++    if (!mask || mask->type != GGML_TYPE_F16 || mask->ne[2] > 1 || mask->ne[3] != (int64_t)n_stream) return xe_reject(4);
++    if (kv_rows && (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) || (get_misalign_bytes(ctx, kv_rows) % 4) != 0)) return xe_reject(12);
++    if (sinks || ggml_flash_attn_ext_bias_is_indexed(dst)) return xe_reject(5);
++    if (ggml_get_op_params_f32(dst, 1) != 0.0f || ggml_get_op_params_f32(dst, 2) != 0.0f) return xe_reject(6);  // alibi, softcap
++    if ((!kv_rows && n_stream != 1) || k->ne[3] != 1 || v->ne[3] != 1) return xe_reject(7);
++    const uint32_t N = (uint32_t)q->ne[1];
++    const uint32_t KV = (uint32_t)(kv_rows ? kv_rows->ne[0] : k->ne[1]);
++    if ((int)(N * n_stream) < min_tok || v->ne[1] != k->ne[1] || k->ne[2] != v->ne[2] || q->ne[2] % k->ne[2] != 0) return xe_reject(8);
++    if (mask->ne[0] < KV || mask->ne[1] < N) return xe_reject(9);
++    const uint32_t G = (uint32_t)(q->ne[2] / k->ne[2]);
++    if (G > 32 || 32 % G != 0) return xe_reject(10);
++    auto al16 = [&](const ggml_tensor * t) {
++        return (t->nb[1] % 16) == 0 && (t->nb[2] % 16) == 0 && (t->nb[3] % 16) == 0 && (get_misalign_bytes(ctx, t) % 16) == 0;
++    };
++    if (!al16(q) || !al16(k) || !al16(v) || !al16(dst) || (mask->nb[1] % 2) != 0) return xe_reject(11);
++
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    const vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q,    true);
++    const vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k,    true);
++    const vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v,    true);
++    const vk_subbuffer m_buf = ggml_vk_tensor_subbuffer(ctx, mask, true);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,  true);
++
++    const uint32_t TOK = 32 / G;
++    vk_fa_xe_prefill_push_constants pc = {
++        N, KV, G, TOK,
++        (uint32_t)(q->nb[1] / 16), (uint32_t)(q->nb[2] / 16),
++        (uint32_t)(k->nb[1] / 16), (uint32_t)(k->nb[2] / 16),
++        (uint32_t)(v->nb[1] / 16), (uint32_t)(v->nb[2] / 16),
++        (uint32_t)(mask->nb[1] / 2),
++        (uint32_t)(dst->nb[1] / 16), (uint32_t)(dst->nb[2] / 16),
++        get_misalign_bytes(ctx, q) / 16, get_misalign_bytes(ctx, k) / 16, get_misalign_bytes(ctx, v) / 16,
++        get_misalign_bytes(ctx, mask) / 2, get_misalign_bytes(ctx, dst) / 16,
++        ggml_get_op_params_f32(dst, 0),
++        (uint32_t)(q->nb[3] / 16), (uint32_t)(mask->nb[3] / 2), (uint32_t)(dst->nb[3] / 16),
++        (uint32_t)k->ne[1], kv_rows ? get_misalign_bytes(ctx, kv_rows) / 4 : 0,
++    };
++    const vk_subbuffer r_buf = kv_rows ? ggml_vk_tensor_subbuffer(ctx, kv_rows, true) : m_buf;  // unused without row lists
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { q_buf, k_buf, v_buf, m_buf, d_buf, r_buf }, pc, { CEIL_DIV(N, TOK), (uint32_t)k->ne[2], n_stream });
++    return true;
++}
++
+ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
++    if (ggml_vk_flash_attn_xe_prefill(ctx, subctx, q, k, v, mask, sinks, dst)) {
++        return;
++    }
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+     std::cerr << "), (" << v << ", name=" << v->name << ", type=" << v->type << ", ne0=" << v->ne[0] << ", ne1=" << v->ne[1] << ", ne2=" << v->ne[2] << ", ne3=" << v->ne[3] << ", nb0=" << v->nb[0] << ", nb1=" << v->nb[1] << ", nb2=" << v->nb[2] << ", nb3=" << v->nb[3];
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_xe_prefill.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_xe_prefill.comp
+new file mode 100644
+index 0000000..5aa56f0
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_xe_prefill.comp
+@@ -0,0 +1,275 @@
++#version 450
++
++// icu: flash attention prefill for GPUs without matrix cores (Intel Xe-LPG).
++//
++// One workgroup owns BR query rows that share one KV head: TOK = BR / G tokens times the
++// G query heads of that KV head. Q (pre-scaled, f16) stays in shared memory for the whole
++// KV loop, K/V blocks of BC positions go through shared memory once per workgroup, the
++// output accumulator is spread over the threads (RPT rows x 8 dims each), so no thread holds
++// a full head row and HSK=HSV=256 fits without spilling. Blocks whose mask is -inf for all
++// rows are skipped. f16 K/V, f16 mask broadcast over heads, f32 Q and dst.
++
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_shuffle : require
++
++// spec constants: the host passes { D, 0, DBG, SR, BC, WG, DS }; defaults tuned on Xe-LPG (155H):
++// WG=512, DS=2, SR=2, BC=32 -> 2.6x the scalar path at 512 tokens x 8.7k kv
++layout(constant_id = 0) const uint D   = 256;  // HSK == HSV; the PV split needs D / 8 == 32
++layout(constant_id = 2) const uint DBG = 0;    // profiling: 1 skips Q.K, 2 P.V, 4 the K/V loads, 8 softmax
++layout(constant_id = 3) const uint SR  = 2;    // Q.K register tile rows per lane group
++layout(constant_id = 4) const uint BC  = 32;   // kv positions per block
++layout(constant_id = 5) const uint WG  = 512;  // threads
++layout(constant_id = 6) const uint DS  = 2;    // adjacent lanes splitting D in Q.K, summed with shuffles
++
++const uint BR  = 32;                 // query rows per workgroup
++const uint D8  = D / 8;              // uvec4 (8 halves) per row
++const uint KS  = D8 + 1;             // padded row stride for Q/K, against bank conflicts
++const uint RPT = BR / (WG / 32);     // rows per thread in P.V
++const uint SC  = (BR * BC * DS / WG) / SR;  // Q.K register tile cols
++
++layout(local_size_x_id = 5, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter {
++    uint N;      // query tokens
++    uint KV;     // kv positions
++    uint G;      // query heads per kv head
++    uint TOK;    // tokens per workgroup = BR / G
++    uint q_n1; uint q_n2;   // vec4 units
++    uint k_n1; uint k_n2;   // uvec4 units
++    uint v_n1; uint v_n2;   // uvec4 units
++    uint m_n1;              // halves
++    uint d_n1; uint d_n2;   // vec4 units
++    uint q_off; uint k_off; uint v_off; uint m_off; uint d_off;
++    float scale;
++    uint q_n3; uint m_n3; uint d_n3;  // per stream (same units as above)
++    uint n_cells;            // rows of the K/V cache
++    uint rows_off;           // kv row lists, in ints
++} p;
++
++layout(binding = 0, std430) readonly  buffer Qb { vec4      q[]; };
++layout(binding = 1, std430) readonly  buffer Kb { uvec4     k[]; };
++layout(binding = 2, std430) readonly  buffer Vb { uvec4     v[]; };
++layout(binding = 3, std430) readonly  buffer Mb { float16_t m[]; };
++layout(binding = 4, std430) writeonly buffer Ob { vec4      o[]; };
++layout(binding = 5, std430) readonly  buffer Rb { int       rows[]; };  // [KV, streams], negative = padding
++
++layout(constant_id = 7) const uint USE_ROWS = 0;  // column i of stream s reads K/V row rows[s * KV + i]
++
++shared uvec4 Qs[BR * KS];
++shared uvec4 Ks[BC * KS];
++shared uvec4 Vs[BC * D8];
++shared float Ps[BR * BC];
++shared float m_s[BR];
++shared float l_s[BR];
++shared float a_s[BR];
++const uint SCAN  = 128;  // columns checked at once
++const uint QUEUE = 256;  // at least BC + SCAN
++shared uint  live_s[SCAN / 32];
++shared uint  q_s[QUEUE];
++shared uint  row_s[BC];
++
++const float NEG_INF = uintBitsToFloat(0xFF800000u);
++
++vec4 ps4(uint i4) { return vec4(Ps[i4 * 4], Ps[i4 * 4 + 1], Ps[i4 * 4 + 2], Ps[i4 * 4 + 3]); }
++void ps4w(uint i4, vec4 x) { Ps[i4 * 4] = x.x; Ps[i4 * 4 + 1] = x.y; Ps[i4 * 4 + 2] = x.z; Ps[i4 * 4 + 3] = x.w; }
++
++void unpack8(uvec4 u, out vec4 lo, out vec4 hi) {
++    lo = vec4(unpackHalf2x16(u.x), unpackHalf2x16(u.y));
++    hi = vec4(unpackHalf2x16(u.z), unpackHalf2x16(u.w));
++}
++
++void main() {
++    const uint t    = gl_LocalInvocationID.x;
++    const uint tok0 = gl_WorkGroupID.x * p.TOK;
++    const uint kvh  = gl_WorkGroupID.y;
++    const uint strm = gl_WorkGroupID.z;
++    const uint q_base = p.q_off + strm * p.q_n3;
++    const uint m_base = p.m_off + strm * p.m_n3;
++    const uint r_base = p.rows_off + strm * p.KV;
++
++    // Q tile -> shared, scaled, f16
++    for (uint idx = t; idx < BR * D8; idx += WG) {
++        const uint r = idx / D8, d8 = idx % D8;
++        const uint tok = tok0 + r / p.G;
++        const uint head = kvh * p.G + r % p.G;
++        uvec4 u = uvec4(0);
++        if (r < p.TOK * p.G && tok < p.N) {
++            const uint qi = q_base + tok * p.q_n1 + head * p.q_n2 + d8 * 2;
++            const vec4 a = q[qi] * p.scale, b = q[qi + 1] * p.scale;
++            u = uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw));
++        }
++        Qs[r * KS + d8] = u;
++    }
++    if (t < BR) {
++        m_s[t] = NEG_INF;
++        l_s[t] = 0.0;
++    }
++
++    const uint c  = t % 32;      // S: kv column
++    const uint dg = t % 32;      // PV: group of 8 output dims
++    const uint rg = t / 32;      // rows rg*RPT .. rg*RPT+RPT-1
++
++    vec4 acc_lo[RPT], acc_hi[RPT];
++    [[unroll]] for (uint i = 0; i < RPT; ++i) { acc_lo[i] = vec4(0); acc_hi[i] = vec4(0); }
++
++    // Gather the columns that any row of this workgroup attends to, in list order, and process them
++    // in full blocks. With row lists most columns are padding or belong to other tokens.
++    uint scan = 0, head_q = 0, n_q = 0;  // uniform
++    while (true) {
++        while (n_q < BC && scan < p.KV) {
++            if (t < SCAN / 32) live_s[t] = 0;
++            barrier();
++            for (uint idx = t; idx < p.TOK * SCAN; idx += WG) {
++                const uint cc = idx % SCAN, tok = tok0 + idx / SCAN, col = scan + cc;
++                if (tok < p.N && col < p.KV && float(m[m_base + tok * p.m_n1 + col]) != NEG_INF) {
++                    atomicOr(live_s[cc / 32], 1u << (cc % 32));
++                }
++            }
++            barrier();
++            uint add = 0;
++            [[unroll]] for (uint w = 0; w < SCAN / 32; ++w) {
++                const uint bits = live_s[w];
++                if (t / 32 == w && (bits & (1u << (t % 32))) != 0) {
++                    q_s[(head_q + n_q + add + bitCount(bits & ((1u << (t % 32)) - 1u))) % QUEUE] = scan + t;
++                }
++                add += bitCount(bits);
++            }
++            n_q  += add;
++            scan += SCAN;
++            barrier();
++        }
++        if (n_q == 0) break;
++        const uint n_b = min(n_q, BC);
++
++        // mask tile -> Ps
++        for (uint idx = t; idx < BR * BC; idx += WG) {
++            const uint r = idx / BC, cc = idx % BC;
++            const uint tok = tok0 + r / p.G;
++            float mv = NEG_INF;
++            if (r < p.TOK * p.G && tok < p.N && cc < n_b) {
++                mv = float(m[m_base + tok * p.m_n1 + q_s[(head_q + cc) % QUEUE]]);
++            }
++            Ps[idx] = mv;
++        }
++        if (t < BC) {
++            const uint col = t < n_b ? q_s[(head_q + t) % QUEUE] : 0xFFFFFFFFu;
++            row_s[t] = USE_ROWS != 0 && t < n_b ? uint(rows[r_base + col]) : col;
++        }
++        barrier();
++
++        // K/V tile -> shared
++        for (uint idx = t; idx < BC * D8; idx += WG) {
++            const uint cc = idx / D8, d8 = idx % D8;
++            uvec4 kk = uvec4(0), vv = uvec4(0);
++            const uint row = row_s[cc];
++            if ((DBG & 4) == 0 && row < p.n_cells) {
++                kk = k[p.k_off + row * p.k_n1 + kvh * p.k_n2 + d8];
++                vv = v[p.v_off + row * p.v_n1 + kvh * p.v_n2 + d8];
++            }
++            Ks[cc * KS + d8] = kk;
++            Vs[cc * D8 + d8] = vv;
++        }
++        barrier();
++
++        // S = Q K^T (+ mask): DS adjacent lanes split D and sum with shuffles; each lane group
++        // owns SR rows x SC cols, cols strided by BC / SC
++        {
++            const uint CS  = BC / SC;
++            const uint u   = t / DS;
++            const uint ds  = t % DS;
++            const uint sc0 = u % CS;
++            const uint sr0 = (u / CS) * SR;
++            float s[SR][SC];
++            [[unroll]] for (uint i = 0; i < SR; ++i) [[unroll]] for (uint j = 0; j < SC; ++j) s[i][j] = 0.0;
++            if ((DBG & 1) == 0) [[unroll]] for (uint jd = 0; jd < D8 / DS; ++jd) {
++                const uint d8 = jd * DS + ds;
++                f16vec4 k0[SC], k1[SC];
++                [[unroll]] for (uint j = 0; j < SC; ++j) {
++                    const uvec4 kk = Ks[(sc0 + j * CS) * KS + d8];
++                    k0[j] = f16vec4(unpackFloat2x16(kk.x), unpackFloat2x16(kk.y));
++                    k1[j] = f16vec4(unpackFloat2x16(kk.z), unpackFloat2x16(kk.w));
++                }
++                [[unroll]] for (uint i = 0; i < SR; ++i) {
++                    const uvec4 qq = Qs[(sr0 + i) * KS + d8];
++                    const f16vec4 q0 = f16vec4(unpackFloat2x16(qq.x), unpackFloat2x16(qq.y));
++                    const f16vec4 q1 = f16vec4(unpackFloat2x16(qq.z), unpackFloat2x16(qq.w));
++                    [[unroll]] for (uint j = 0; j < SC; ++j) {
++                        s[i][j] += float(dot(q0, k0[j]) + dot(q1, k1[j]));
++                    }
++                }
++            }
++            [[unroll]] for (uint i = 0; i < SR; ++i) [[unroll]] for (uint j = 0; j < SC; ++j) {
++                float x = s[i][j];
++                [[unroll]] for (uint w = 1; w < DS; w *= 2) x += subgroupShuffleXor(x, w);
++                if ((i * SC + j) % DS == ds) {
++                    const uint idx = (sr0 + i) * BC + sc0 + j * CS;
++                    Ps[idx] += x;
++                }
++            }
++        }
++        barrier();
++
++        // online softmax, one thread per row
++        if ((DBG & 8) == 0 && t < BR) {
++            const float mold = m_s[t];
++            float mx = mold;
++            [[unroll]] for (uint c4 = 0; c4 < BC / 4; ++c4) {
++                const vec4 sv = ps4(t * (BC / 4) + c4);
++                mx = max(mx, max(max(sv.x, sv.y), max(sv.z, sv.w)));
++            }
++            float alpha = 1.0;
++            float sum = 0.0;
++            if (mx == NEG_INF) {
++                [[unroll]] for (uint c4 = 0; c4 < BC / 4; ++c4) ps4w(t * (BC / 4) + c4, vec4(0));
++            } else {
++                alpha = exp(mold - mx);   // mold = -inf -> 0
++                [[unroll]] for (uint c4 = 0; c4 < BC / 4; ++c4) {
++                    const vec4 pv = exp(ps4(t * (BC / 4) + c4) - mx);
++                    ps4w(t * (BC / 4) + c4, pv);
++                    sum += pv.x + pv.y + pv.z + pv.w;
++                }
++                m_s[t] = mx;
++            }
++            l_s[t] = l_s[t] * alpha + sum;
++            a_s[t] = alpha;
++        }
++        barrier();
++
++        // O = O*alpha + P V
++        [[unroll]] for (uint i = 0; i < RPT; ++i) {
++            const float a = a_s[rg * RPT + i];
++            acc_lo[i] *= a;
++            acc_hi[i] *= a;
++        }
++        if ((DBG & 2) == 0) [[unroll]] for (uint c4 = 0; c4 < BC / 4; ++c4) {
++            vec4 pr[RPT];
++            [[unroll]] for (uint i = 0; i < RPT; ++i) pr[i] = ps4((rg * RPT + i) * (BC / 4) + c4);
++            [[unroll]] for (uint j = 0; j < 4; ++j) {
++                vec4 v0, v1;
++                unpack8(Vs[(c4 * 4 + j) * D8 + dg], v0, v1);
++                [[unroll]] for (uint i = 0; i < RPT; ++i) {
++                    acc_lo[i] += pr[i][j] * v0;
++                    acc_hi[i] += pr[i][j] * v1;
++                }
++            }
++        }
++        barrier();
++        head_q = (head_q + n_b) % QUEUE;
++        n_q   -= n_b;
++    }
++
++    [[unroll]] for (uint i = 0; i < RPT; ++i) {
++        const uint r = rg * RPT + i;
++        const uint tok = tok0 + r / p.G;
++        const uint head = kvh * p.G + r % p.G;
++        if (r < p.TOK * p.G && tok < p.N) {
++            const float l = l_s[r];
++            const float inv = l > 0.0 ? 1.0 / l : 0.0;
++            const uint oi = p.d_off + strm * p.d_n3 + tok * p.d_n2 + head * p.d_n1 + dg * 2;
++            o[oi]     = acc_lo[i] * inv;
++            o[oi + 1] = acc_hi[i] * inv;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index d54b501..f6f4c88 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -793,6 +793,7 @@ void process_shaders() {
+     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
+     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
+     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
++    string_to_spv("flash_attn_xe_prefill", "flash_attn_xe_prefill.comp", {});
+     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
+     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
+     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 80d0b58..1480228 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -18442,6 +18442,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 1}, 1152, 1152, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, {1, 1}, 1152, 1152, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+ 
++    // icu: Qwen4-35B-A3B prefill (16 q heads, 2 kv heads, head 256) at depth, f16 K/V
++    for (int64_t nb : {8, 16, 32, 64, 128}) {
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8704, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++    }
++    for (int64_t kv : {2048, 8704}) {
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
++        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_F16));
++    }
++
+     // GCN sparse attention break-even for multiple query tokens.
+     for (int64_t kv : {16384, 32768, 65536}) {
+         for (int64_t nq : {1, 2, 4, 8, 16, 32, 64}) {

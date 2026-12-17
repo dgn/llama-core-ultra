@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 10:57:36 +0100
+Subject: [PATCH 07/14] vulkan: skip empty columns in the integer MUL_MAT_ID
+ shader
+
+A tile has 64 columns, but with many experts most of them get only a few rows per batch, e.g. 16 on average for 512 tokens and 256 experts. The shader loaded and multiplied all columns anyway. Stop at the first empty one, and interleave the columns of the subgroups so that they share the filled ones.
+
+Qwen4-35B-A3B (experts Q4_K) on a Core Ultra 7 165H, llama-bench, mean of 4 runs:
+- pp512: 232 -> 265 t/s
+- pp128: 145 -> 197 t/s
+---
+ .../ggml-vulkan/vulkan-shaders/mul_mmq.comp   | 24 ++++++++++++++++---
+ tests/test-backend-ops.cpp                    |  3 +++
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
+index 52a1918..c80e1e6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
+@@ -178,6 +178,16 @@ void main() {
+     const uint warp_r = warp_i % (BM / WM);
+     const uint warp_c = warp_i / (BM / WM);
+ 
++#ifdef MUL_MAT_ID
++    // Most experts get fewer rows than a tile has columns. Interleave the columns of the subgroups,
++    // so that they share the filled ones, and stop at the first empty one.
++    const uint WARPS_N = BN / WN;
++    const uint n_cols = min(_ne1, BN);
++#define TILE_COL(wsic) (((wsic) * WARPS_N + warp_c) * WSUBN)
++#else
++#define TILE_COL(wsic) (warp_c * WN + (wsic) * WSUBN)
++#endif
++
+     const uint loadr_a = gl_LocalInvocationID.x % (BK / LOAD_VEC_A);
+     const uint loadc_a = gl_LocalInvocationID.x / (BK / LOAD_VEC_A);
+     const uint loadr_b = gl_LocalInvocationID.x % (BK / LOAD_VEC_B);
+@@ -231,6 +241,9 @@ void main() {
+             const uint buf_ib = loadc_b + l;
+ 
+ #ifdef MUL_MAT_ID
++            if (buf_ib >= n_cols) {
++                break;
++            }
+             const u16vec2 row_idx = row_ids[buf_ib];
+             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
+ #else
+@@ -260,8 +273,13 @@ void main() {
+             }
+ 
+             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
++#ifdef MUL_MAT_ID
++                if (TILE_COL(wsic) >= n_cols) {
++                    break;
++                }
++#endif
+                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+-                    const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
++                    const uint ib = k_step * BN + TILE_COL(wsic) + tiwc * TN + cc;
+                     block_b_to_registers(ib);
+ 
+                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+@@ -280,7 +298,7 @@ void main() {
+     }
+ 
+     const uint dr = ir * BM + warp_r * WM;
+-    const uint dc = ic * BN + warp_c * WN;
++    const uint dc = ic * BN;
+ 
+ #ifndef MUL_MAT_ID
+     const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
+@@ -290,7 +308,7 @@ void main() {
+         [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+ 
+             const uint dr_warp = dr + wsir * WSUBM + tiwr * TM;
+-            const uint dc_warp = dc + wsic * WSUBN + tiwc * TN;
++            const uint dc_warp = dc + TILE_COL(wsic) + tiwc * TN;
+             [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+ #ifdef MUL_MAT_ID
+                 const uint row_i = dc_warp + cc;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 1480228..5d25463 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15632,6 +15632,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
+     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
++    // many experts with few rows each, so most tiles are only partly filled
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, 130, 2048));
++    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, 8, false, 2048, 512, 512));
+     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
+     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
+     for (int64_t n : {7, 8, 9, 21, 24}) {

@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Bianco <info.francescobianco@gmail.com>
+Date: Mon, 7 Dec 2026 01:42:34 +0100
+Subject: [PATCH 03/14] vulkan small batch matvec chunks
+
+From https://github.com/francescobianco/yoga-ai (patches/0004-vulkan-small-batch-matvec-chunks.patch), rebased onto 77d428c.
+
+Changed from the original: a path of its own next to upstream's mat-vec path, chunks up to 40 columns instead of 64, no higher token limit for the MUL_MAT_ID mat-vec path, since the matmul shader is faster now, and tests.
+
+Qwen4-35B-A3B (Q4_K/Q5_K) on a Core Ultra 7 165H, llama-bench, without -> with chunks, mean of 4 runs:
+- 12 tokens: 382 -> 198 ms
+- 24 tokens: 435 -> 268 ms
+- 32 tokens: 470 -> 323 ms
+- 40 tokens: 378 -> 332 ms
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h |  1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp      | 82 ++++++++++++++++++++++-
+ tests/test-backend-ops.cpp                |  6 ++
+ 3 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 3682675..f8ecc91 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -140,6 +140,7 @@ enum vk_mul_mat_path {
+     VK_MUL_MAT_VEC_NC,         // mat-vec, non-contiguous f16 A
+     VK_MUL_MAT_VEC_TRANSPOSED, // one output row: B^T*A as a mat-vec
+     VK_MUL_MAT_VEC,            // mat-vec (mul_mat_vec*.comp)
++    VK_MUL_MAT_VEC_CHUNKS,     // mat-vec in chunks of mul_mat_vec_max_cols columns, cannot be a fusion anchor
+     VK_MUL_MAT_MAT,            // matmul
+ };
+ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 494a125..5238631 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8473,7 +8473,7 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
+ 
+     auto get_pipeline = [&](ggml_type b_type) {
+         return indexed ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, a->type, b_type, m, a->ne[0]) :
+-                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, b->ne[1], m, a->ne[0]);
++                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, std::min<int64_t>(b->ne[1], mul_mat_vec_max_cols), m, a->ne[0]);
+     };
+     vk_pipeline pipeline;
+     if (ctx->device->integer_dot_signed && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) &&
+@@ -8711,6 +8711,48 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
+         }
+     }
+ 
++    if (batch_n && ne11 > mul_mat_vec_max_cols) {
++        // chunks of max cols: offset the B and D bindings by whole columns
++        const uint32_t nchunk = mul_mat_vec_max_cols;
++        const uint64_t y_col_bytes = quantize_y ? ne10 * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)
++                                                : ne10 * (f16_f32_kernel ? sizeof(float) : sizeof(ggml_fp16_t));
++        const uint64_t d_col_bytes = ne20 * sizeof(float);
++        const uint32_t n_full = (uint32_t) (ne11 / nchunk);
++        const uint32_t n_tail = (uint32_t) (ne11 % nchunk);
++        vk_pipeline dmmv_tail = nullptr;
++        if (n_tail > 0) {
++            dmmv_tail = ggml_vk_get_dequantize_mul_mat_vec(ctx, src0->type, quantize_y ? GGML_TYPE_Q8_1 : y_kernel_type, n_tail, ne20, ne00);
++            if (ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange) {
++                dmmv_tail = ggml_vk_get_64b_indexing_pipeline(ctx, dmmv_tail);
++            }
++            ggml_pipeline_request_descriptor_sets(ctx, dmmv_tail, 1);
++        }
++        if (n_full > 0) {
++            ggml_pipeline_request_descriptor_sets(ctx, dmmv, n_full);
++        }
++        const vk_mat_vec_push_constants pc = {
++            (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
++            stride_batch_x, stride_batch_y, stride_batch_d,
++            fusion_flags, 0,
++            (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
++        };
++        for (uint64_t c0 = 0; c0 < ne11; c0 += nchunk) {
++            const uint64_t nc = std::min<uint64_t>(nchunk, ne11 - c0);
++            vk_subbuffer y_sub = { d_Y.buffer, d_Y.offset + c0 * y_col_bytes, nc * y_col_bytes };
++            vk_subbuffer d_sub = { d_D.buffer, d_D.offset + c0 * d_col_bytes, nc * d_col_bytes };
++            ggml_vk_dispatch_pipeline(ctx, subctx, nc == nchunk ? dmmv : dmmv_tail,
++                                      { d_X, y_sub, d_sub, d_sub, d_sub },
++                                      pc, { groups_x, 1, groups_z });
++        }
++        if (x_non_contig) {
++            ctx->prealloc_x_need_sync = true;
++        }
++        if (y_non_contig || quantize_y) {
++            ctx->prealloc_y_need_sync = true;
++        }
++        return;
++    }
++
+     ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
+ 
+     uint32_t base_work_group_y = 0;
+@@ -8743,6 +8785,38 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     }
+ }
+ 
++// small batches (8 < n <= GGML_VK_MMV_CHUNK_MAX) as mat-vec in chunks of 8 columns.
++// The matmul shaders waste most of the work at small n on Intel Xe-LPG.
++static bool ggml_vk_mmv_chunk_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * dst) {
++    static const int64_t max_n = getenv("GGML_VK_MMV_CHUNK_MAX") ? atoll(getenv("GGML_VK_MMV_CHUNK_MAX")) : 40;
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    if (dst->ne[1] <= (int64_t) mul_mat_vec_max_cols || dst->ne[1] > max_n) {
++        return false;
++    }
++    if (ctx->num_additional_fused_ops != 0 || dst->src[2] != nullptr) {
++        return false;
++    }
++    if (!(ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F16) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (src0->ne[2] * src0->ne[3] != 1 || src1->ne[2] * src1->ne[3] != 1) {
++        return false;
++    }
++    if (!ggml_vk_dim01_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
++        return false;
++    }
++    if (get_misalign_bytes(ctx, src1) != 0 || get_misalign_bytes(ctx, dst) != 0) {
++        return false;
++    }
++    const uint64_t align = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
++    const uint64_t ne10 = src1->ne[0];
++    const uint64_t y_f32 = mul_mat_vec_max_cols * ne10 * sizeof(float);
++    const uint64_t y_q8  = mul_mat_vec_max_cols * ne10 * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
++    const uint64_t d_b   = mul_mat_vec_max_cols * dst->ne[0] * sizeof(float);
++    return ne10 % 128 == 0 && y_f32 % align == 0 && y_q8 % align == 0 && d_b % align == 0;
++}
++
+ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     const ggml_tensor * src0 = dst->src[0];
+@@ -9359,6 +9433,9 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
+         return VK_MUL_MAT_VEC;
+     }
++    if (ggml_vk_mmv_chunk_ok(ctx, dst)) {
++        return VK_MUL_MAT_VEC_CHUNKS;
++    }
+     return VK_MUL_MAT_MAT;
+ }
+ 
+@@ -9419,6 +9496,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+             ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
+             folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
+             break;
++        case VK_MUL_MAT_VEC_CHUNKS:
++            ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
++            break;
+         case VK_MUL_MAT_MAT:
+             folded = ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
+             break;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index bf32ccd..80d0b58 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -15467,6 +15467,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
+     }
+ 
++    // small batches: just below and above the mat-vec limits, with and without a partial chunk
++    for (ggml_type type_a : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_F16 }) {
++        for (int64_t n : { 9, 12, 16, 33, 40, 41 }) {
++            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 320, n, 2048, {1, 1}, {1, 1}));
++        }
++    }
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));

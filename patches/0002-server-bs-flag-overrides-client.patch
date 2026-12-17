@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Francesco Bianco <info.francescobianco@gmail.com>
+Date: Mon, 7 Dec 2026 01:55:32 +0100
+Subject: [PATCH 02/14] server bs flag overrides client
+
+From https://github.com/francescobianco/yoga-ai (patches/0003-server-bs-flag-overrides-client.patch), rebased onto 77d428c.
+---
+ common/sampling.cpp             | 4 ++++
+ common/sampling.h               | 3 +++
+ tools/server/server-context.cpp | 6 +++++-
+ 3 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 823e915..2d9757f 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -650,6 +650,10 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+     }
+ }
+ 
++bool common_sampler_backend_compatible(const struct common_sampler * gsmpl) {
++    return gsmpl && !gsmpl->grmr && !gsmpl->rbudget;
++}
++
+ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+     if (!gsmpl) {
+         return nullptr;
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..41793c7 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+ // get the underlying llama_sampler_chain
+ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+ 
++// icu: false when the chain has a grammar or a reasoning budget (not supported by backend sampling)
++bool common_sampler_backend_compatible(const struct common_sampler * gsmpl);
++
+ // extended sampling implementation:
+ //
+ // - set logits
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b183e84..79df18f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2115,7 +2115,11 @@ private:
+ 
+             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
+ 
+-            bool use_backend_sampling = task.params.sampling.backend_sampling;
++            // icu: when the server is started with -bs, a client cannot turn backend sampling off
++            // (the web UI sends backend_sampling=false; CPU sampling costs 1-3 tok/s here),
++            // except where the chain can't run on the backend (grammar for tools, reasoning budget)
++            bool use_backend_sampling = (task.params.sampling.backend_sampling || params_base.sampling.backend_sampling) &&
++                common_sampler_backend_compatible(slot.smpl.get());
+ 
+             // TODO: getting pre sampling logits is not yet supported with backend sampling
+             use_backend_sampling &= !need_pre_sample_logits;

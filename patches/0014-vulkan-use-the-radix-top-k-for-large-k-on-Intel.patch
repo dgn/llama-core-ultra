@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Grimm <dgrimm@redhat.com>
+Date: Thu, 17 Dec 2026 16:28:34 +0100
+Subject: [PATCH 14/14] vulkan: use the radix top-k for large k on Intel
+
+The tournament needs workgroups of 1024 invocations for k = 512, which is slow on Xe-LPG. The radix select works with 256. Also write its output in a fixed order, it depended on the scheduling before.
+
+Core Ultra 7 165H, top 512 of 2240, 512 rows: 2.3 -> 0.2 ms.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  8 +-
+ .../vulkan-shaders/topk_radix_select.comp     | 95 +++++++++++--------
+ 2 files changed, 58 insertions(+), 45 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d5cb2ab..c6ce9e9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4572,7 +4572,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     // large-k fallback: one workgroup per row, radix-select instead of a full sort. The QSA
+     // variant (spec constant 1) additionally gathers the qwen4 indexer input on the fly.
+     {
+-        const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
++        // Xe-LPG: 1024 invocations fill a whole subslice
++        const uint32_t BLOCK_SIZE = 1u << std::min(device->vendor_id == VK_VENDOR_ID_INTEL ? 8u : 10u, device->max_workgroup_size_log2);
+         // the bucket scan needs one invocation per radix bucket
+         if (BLOCK_SIZE >= 256) {
+             if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+@@ -14494,9 +14495,10 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
+     uint32_t nrows = ggml_nrows(src0);
+     uint32_t k = dst->ne[0];
+ 
+-    // tournament path is faster where it fits; use radix-select only past its k limit
++    // tournament path is faster where it fits; use radix-select only past its k limit, or for a large k on Intel
+     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
+-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
++    const bool prefer_radix = ctx->device->vendor_id == VK_VENDOR_ID_INTEL && k >= 256 && ctx->device->pipeline_topk_radix_f32 != nullptr;
++    if (prefer_radix || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
+         GGML_ASSERT(pipeline != nullptr);
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp b/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
+index 4ba656e..75025be 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/topk_radix_select.comp
+@@ -42,7 +42,6 @@ shared uint histo[RADIX_SIZE];
+ shared uint sh_bucket;
+ shared uint sh_above;
+ shared uint sh_tied;
+-shared uint out_count;
+ #if USE_SUBGROUPS
+ shared uint sg_tied[NUM_SUBGROUPS];
+ #else
+@@ -85,6 +84,48 @@ float load(uint row, uint i, bool first) {
+     return scratch[off];
+ }
+ 
++// sum of ct over the invocations before this one
++uint scan_before(const uint ct) {
++    const uint tid = gl_LocalInvocationID.x;
++#if USE_SUBGROUPS
++    const uint sg = gl_SubgroupID;
++    const uint st = subgroupAdd(ct);
++    if (subgroupElect()) {
++        sg_tied[sg] = st;
++    }
++    barrier();
++
++    if (sg == 0) {
++        const uint lane = gl_SubgroupInvocationID;
++        uint acc = 0;
++        for (uint c0 = 0; c0 < NUM_SUBGROUPS; c0 += SUBGROUP_SIZE) {
++            const uint c = c0 + lane;
++            const uint t = c < NUM_SUBGROUPS ? sg_tied[c] : 0u;
++            const uint e = subgroupExclusiveAdd(t);
++            if (c < NUM_SUBGROUPS) {
++                sg_tied[c] = acc + e;
++            }
++            acc += subgroupAdd(t);
++        }
++    }
++    barrier();
++
++    return sg_tied[sg] + subgroupExclusiveAdd(ct);
++#else
++    // inclusive Hillis-Steele scan, ping-ponging between the two halves
++    uint src = 0;
++    tie_scan[tid] = ct;
++    barrier();
++    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
++        const uint v = tie_scan[src + tid];
++        tie_scan[(BLOCK_SIZE - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
++        src = BLOCK_SIZE - src;
++        barrier();
++    }
++    return tie_scan[src + tid] - ct;
++#endif
++}
++
+ // one workgroup per row: radix-select the K-th largest, then compact it plus enough ties
+ void topk(const uint row) {
+     const uint tid = gl_LocalInvocationID.x;
+@@ -188,17 +229,22 @@ void topk(const uint row) {
+     const uint threshold = prefix;
+     const bool all_ties  = sh_tied == desired;
+ 
+-    if (tid == 0) {
+-        out_count = 0;
++    // Write in invocation order, so that the output does not depend on the scheduling.
++    uint cs = 0;
++    for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
++        const uint key = f2ui(load(row, i, false));
++        cs += (all_ties ? key >= threshold : key > threshold) ? 1u : 0u;
+     }
+-    barrier();
++    uint out_pos = row_out + scan_before(cs);
+ 
+     if (all_ties) {
+         for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+             if (f2ui(load(row, i, false)) >= threshold) {
+-                data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
++                data_d[out_pos++] = int(i);
+             }
+         }
++        // the next row starts with its own shared data
++        barrier();
+         return;
+     }
+ 
+@@ -207,47 +253,12 @@ void topk(const uint row) {
+     for (uint i = tid; i < ncols; i += BLOCK_SIZE) {
+         const uint key = f2ui(load(row, i, false));
+         if (key > threshold) {
+-            data_d[row_out + atomicAdd(out_count, 1u)] = int(i);
++            data_d[out_pos++] = int(i);
+         }
+         ct += key == threshold ? 1u : 0u;
+     }
+-#if USE_SUBGROUPS
+-    const uint sg = gl_SubgroupID;
+-    const uint st = subgroupAdd(ct);
+-    if (subgroupElect()) {
+-        sg_tied[sg] = st;
+-    }
+-    barrier();
+-
+-    if (sg == 0) {
+-        const uint lane = gl_SubgroupInvocationID;
+-        uint acc = 0;
+-        for (uint c0 = 0; c0 < NUM_SUBGROUPS; c0 += SUBGROUP_SIZE) {
+-            const uint c = c0 + lane;
+-            const uint t = c < NUM_SUBGROUPS ? sg_tied[c] : 0u;
+-            const uint e = subgroupExclusiveAdd(t);
+-            if (c < NUM_SUBGROUPS) {
+-                sg_tied[c] = acc + e;
+-            }
+-            acc += subgroupAdd(t);
+-        }
+-    }
+     barrier();
+-
+-    uint pos = p.k - desired + sg_tied[sg] + subgroupExclusiveAdd(ct);
+-#else
+-    // inclusive Hillis-Steele scan, ping-ponging between the two halves
+-    uint src = 0;
+-    tie_scan[tid] = ct;
+-    barrier();
+-    for (uint off = 1; off < BLOCK_SIZE; off <<= 1) {
+-        const uint v = tie_scan[src + tid];
+-        tie_scan[(BLOCK_SIZE - src) + tid] = tid >= off ? v + tie_scan[src + tid - off] : v;
+-        src = BLOCK_SIZE - src;
+-        barrier();
+-    }
+-    uint pos = p.k - desired + tie_scan[src + tid] - ct;
+-#endif
++    uint pos = p.k - desired + scan_before(ct);
+     const uint pos_end = min(p.k, pos + ct);
+     for (uint i = tid; i < ncols && pos < pos_end; i += BLOCK_SIZE) {
+         if (f2ui(load(row, i, false)) == threshold) {
