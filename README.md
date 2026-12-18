@@ -40,5 +40,5 @@ On my 165H, before is stock llama.cpp with the same model:
 | | before | after |
 |---|---|---|
 | generation, with tools | 12 t/s | 25 t/s |
-| prefill at 8k context | 146 t/s | 285 t/s |
+| prefill at 8k context | 156 t/s | 300 t/s |
 | reading 77 new tokens at 10k context | 2.2 s | 0.8 s |
