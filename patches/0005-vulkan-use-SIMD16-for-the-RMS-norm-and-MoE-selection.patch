@@ -1,20 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 09:33:40 +0100
-Subject: [PATCH 05/14] vulkan: use SIMD16 for the RMS norm shaders on Intel
+Subject: [PATCH 05/13] vulkan: use SIMD16 for the RMS norm and MoE selection
+ shaders on Intel
 
-Mesa may compile them as SIMD32, which spills heavily: rms_norm_mul_f32_512 has 961 spills and 1936 fills on Xe-LPG.
+Mesa may compile them as SIMD32. The RMS norm then spills heavily: rms_norm_mul_f32_512 has 961 spills and 1936 fills on Xe-LPG. The MoE expert selection is only a bit slower.
 
-Qwen4-35B-A3B (experts Q4_K, rest mostly Q5_K) on a Core Ultra 7 165H, llama-bench, mean of 6 runs:
+Qwen4-35B-A3B (experts Q4_K, rest mostly Q5_K) on a Core Ultra 7 165H, llama-bench.
+
+RMS norm, mean of 6 runs:
 - pp512: 196 -> 228 t/s
 - two-token batch, as with MTP: 70.0 -> 64.2 ms
 - tg32: 17.4 -> 18.9 t/s
+
+MoE expert selection, mean of 8 runs:
+- tg32: 53.4 -> 52.2 ms per token
 ---
- ggml/src/ggml-vulkan/ggml-vulkan.cpp | 29 +++++++++++++++-------------
- 1 file changed, 16 insertions(+), 13 deletions(-)
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 33 ++++++++++++++++------------
+ 1 file changed, 19 insertions(+), 14 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 770fd79..0724df8 100644
+index 770fd79..c84198b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4198,6 +4198,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -73,3 +79,16 @@ index 770fd79..0724df8 100644
          }
      }
  #undef RMS_SHADER
+@@ -5139,9 +5142,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_bf16_f32, "conv2d_dw_whcn_bf16_f32", conv2d_dw_whcn_bf16_f32_len, conv2d_dw_whcn_bf16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_bf16_f32, "conv2d_dw_cwhn_bf16_f32", conv2d_dw_cwhn_bf16_f32_len, conv2d_dw_cwhn_bf16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
+ 
++    // Mesa may choose SIMD32 on Intel, which is slower here
++    const uint32_t topk_moe_subgroup_size = device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 ? 16 : device->subgroup_size;
+     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
+         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
+-            ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
++            ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {topk_moe_subgroup_size, 1u<<i, use_push}, 1, true, true, topk_moe_subgroup_size);
+         }
+     }
+ 

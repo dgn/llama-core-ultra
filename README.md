@@ -1,6 +1,6 @@
 # llama-core-ultra
 
-llama.cpp with a few patches to run Qwen4-35B-A3B faster on Intel Core Ultra (Meteor Lake) laptops with the built-in Arc GPU. I use it with a coding agent on a Core Ultra 7 165H.
+llama.cpp with a few patches to run Qwen4-35B-A3B faster on Intel Core Ultra (Meteor Lake) laptops with the built-in Arc GPU. I use it with a coding agent on a Core Ultra 7 165H. It also works on a Core Ultra 7 265H (Arrow Lake), at about the same speed.
 
 This started with the work of [Francesco Bianco](https://github.com/francescobianco), see [yoga-ai](https://github.com/francescobianco/yoga-ai) for the originals and his very detailed notes. Two patches are his (0002, 0003), rebased onto a newer llama.cpp. The logits read (0001) and the prefill kernel (0004) are based on his, the rest is new.
 

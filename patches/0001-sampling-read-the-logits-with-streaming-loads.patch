@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 10:35:32 +0100
-Subject: [PATCH 01/14] sampling: read the logits with streaming loads
+Subject: [PATCH 01/13] sampling: read the logits with streaming loads
 
 On Intel iGPUs with Mesa the logits are in write-combined memory, where normal loads are very slow. Copy the row with SSE4.1 streaming loads first. The instruction set is checked at runtime, because the default x86-64 build does not enable SSE4.1.
 

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 10:57:36 +0100
-Subject: [PATCH 07/14] vulkan: skip empty columns in the integer MUL_MAT_ID
+Subject: [PATCH 07/13] vulkan: skip empty columns in the integer MUL_MAT_ID
  shader
 
 A tile has 64 columns, but with many experts most of them get only a few rows per batch, e.g. 16 on average for 512 tokens and 256 experts. The shader loaded and multiplied all columns anyway. Stop at the first empty one, and interleave the columns of the subgroups so that they share the filled ones.

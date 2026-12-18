@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 10:35:57 +0100
-Subject: [PATCH 10/14] server: read small additions to a cached prompt in one
+Subject: [PATCH 10/13] server: read small additions to a cached prompt in one
  batch
 
 A few new tokens were split into up to three batches with a checkpoint before each: before the last user message, the message, and the last 4 tokens. For up to 128 new tokens, create one checkpoint of the cached part and decode everything in one batch. If the end of the prompt changes later, up to 128 more tokens have to be read again.

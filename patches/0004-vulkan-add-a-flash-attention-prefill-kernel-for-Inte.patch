@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 09:46:18 +0100
-Subject: [PATCH 04/14] vulkan: add a flash attention prefill kernel for Intel
+Subject: [PATCH 04/13] vulkan: add a flash attention prefill kernel for Intel
  Xe-LPG
 
 The generic path is slow on GPUs without cooperative matrix at head size 256. This kernel keeps 32 query rows in shared memory and loads each K/V block once per workgroup. It first gathers the columns that its rows attend to, so masked columns and the padding of row lists cost almost nothing.

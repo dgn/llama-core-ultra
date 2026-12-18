@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Francesco Bianco <info.francescobianco@gmail.com>
 Date: Mon, 7 Dec 2026 01:42:34 +0100
-Subject: [PATCH 03/14] vulkan small batch matvec chunks
+Subject: [PATCH 03/13] vulkan small batch matvec chunks
 
 From https://github.com/francescobianco/yoga-ai (patches/0004-vulkan-small-batch-matvec-chunks.patch), rebased onto 77d428c.
 

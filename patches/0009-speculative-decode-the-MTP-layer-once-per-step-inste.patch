@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 10:35:56 +0100
-Subject: [PATCH 09/14] speculative: decode the MTP layer once per step instead
+Subject: [PATCH 09/13] speculative: decode the MTP layer once per step instead
  of twice
 
 process() decoded the verified tokens in the draft context, then draft() decoded the next token. Keep the verified tokens on the host instead, drop the rejected ones in accept() and decode the rest together with the next token. draft() already computed the first of them, so its KV cell is kept.

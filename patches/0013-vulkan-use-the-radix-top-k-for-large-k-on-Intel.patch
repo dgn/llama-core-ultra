@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 16:28:34 +0100
-Subject: [PATCH 14/14] vulkan: use the radix top-k for large k on Intel
+Subject: [PATCH 13/13] vulkan: use the radix top-k for large k on Intel
 
 The tournament needs workgroups of 1024 invocations for k = 512, which is slow on Xe-LPG. The radix select works with 256. Also write its output in a fixed order, it depended on the scheduling before.
 
@@ -12,7 +12,7 @@ Core Ultra 7 165H, top 512 of 2240, 512 rows: 2.3 -> 0.2 ms.
  2 files changed, 58 insertions(+), 45 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index d5cb2ab..c6ce9e9 100644
+index ab1d3bf..dc88f1a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -4572,7 +4572,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {

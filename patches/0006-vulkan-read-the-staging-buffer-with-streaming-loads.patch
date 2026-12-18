@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 10:35:56 +0100
-Subject: [PATCH 06/14] vulkan: read the staging buffer with streaming loads
+Subject: [PATCH 06/13] vulkan: read the staging buffer with streaming loads
 
 Without a host-cached coherent memory type, as on Intel iGPUs with Mesa, the staging buffer is write-combined and memcpy from it is very slow. This mostly affects large reads such as the server's context checkpoints.
 
@@ -88,10 +88,10 @@ index f8ecc91..7aca608 100644
  
  // matmul
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 0724df8..6626589 100644
+index c84198b..81bb359 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -16028,9 +16028,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+@@ -16030,9 +16030,7 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
  
      if (tensor_idx == subctx->exit_tensor_idx) {
          // Do staging buffer copies
@@ -102,7 +102,7 @@ index 0724df8..6626589 100644
          subctx->in_memcpys.clear();
          subctx->out_memcpys.clear();
          subctx->memsets.clear();
-@@ -16706,9 +16704,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
+@@ -16708,9 +16706,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
      }
  
      if (do_transfer) {

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Daniel Grimm <dgrimm@redhat.com>
 Date: Thu, 17 Dec 2026 10:35:56 +0100
-Subject: [PATCH 08/14] sampling: select the top-k candidates directly from the
+Subject: [PATCH 08/13] sampling: select the top-k candidates directly from the
  logits
 
 If the first active sampler is a top-k with k <= 128, scan the logits for the k largest instead of building and sorting an array of the whole vocabulary. This also makes common_sampler_clone() cheap, which the server calls for every verified draft. The grammar and a forced reasoning budget token still get all candidates.
